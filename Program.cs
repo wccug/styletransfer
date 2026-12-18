@@ -102,9 +102,78 @@ namespace styletransfer
             Cv2.CvtColor(resultUnorm, bgrResult, ColorConversionCodes.RGB2BGR);
             return bgrResult;
         }
+        static void Blit(Mat dst, Mat src, Rect r)
+        {
+            using var roi = new Mat(dst, r);
+
+            if (src.Channels() != 4)
+            {
+                src.CopyTo(roi);
+                return;
+            }
+
+            Mat[] ch = Cv2.Split(src);
+            using var alpha = new Mat();
+            ch[3].ConvertTo(alpha, MatType.CV_32FC1, 1.0 / 255.0);
+            using var bgr = new Mat();
+            Cv2.Merge(new[] { ch[0], ch[1], ch[2] }, bgr);
+            foreach (var c in ch) c.Dispose();
+
+            using var a3 = new Mat();
+            Cv2.Merge(new[] { alpha, alpha, alpha }, a3);
+            using var inv = new Mat();
+            a3.ConvertTo(inv, MatType.CV_32FC3, -1.0, 1.0);       // 1 - alpha
+
+            using var srcF = new Mat(); bgr.ConvertTo(srcF, MatType.CV_32FC3);
+            using var dstF = new Mat(); roi.ConvertTo(dstF, MatType.CV_32FC3);
+            using var t1 = new Mat(); Cv2.Multiply(srcF, a3, t1);
+            using var t2 = new Mat(); Cv2.Multiply(dstF, inv, t2);
+            using var sum = new Mat(); Cv2.Add(t1, t2, sum);
+            sum.ConvertTo(roi, MatType.CV_8UC3);
+        }
+
+        enum PrintState
+        {
+            None,
+            PrintRequested,
+            PrintInProgress
+        }
 
         static void Main(string[] args)
         {
+
+            const string windowName = "Hackforge Style Transfer Demo";
+            Cv2.NamedWindow(windowName, WindowFlags.Normal | WindowFlags.KeepRatio);
+            Cv2.SetWindowProperty(windowName, WindowPropertyFlags.Fullscreen, (double)WindowFlags.FullScreen);
+
+            string buttonImagePath = Path.Combine(AppContext.BaseDirectory, "button.png");
+            string buttonImagePath2 = Path.Combine(AppContext.BaseDirectory, "button2.png");
+            Mat buttonImageData = Cv2.ImRead(buttonImagePath, ImreadModes.Unchanged);
+            Mat buttonImageData2 = Cv2.ImRead(buttonImagePath2, ImreadModes.Unchanged);
+            bool mouseOverButton = false;
+            PrintState printState = PrintState.None;
+
+            // Layout the button
+            Rect buttonImageRect = new Rect(0, 0, 250, 100);
+            const int buttonMargin = 20;
+            {
+                Rect windowRect = Cv2.GetWindowImageRect(windowName);
+                buttonImageRect.X = 1100;
+                buttonImageRect.Y = 900;
+            }
+
+            MouseCallback mouseCallback = (ev, x, y, flags, userData) =>
+            {
+                mouseOverButton = buttonImageRect.Contains(new Point(x, y));
+
+                if (ev == MouseEventTypes.LButtonUp && mouseOverButton && printState == PrintState.None)
+                {
+                    printState = PrintState.PrintRequested;
+                }
+            };
+
+            Cv2.SetMouseCallback(windowName, mouseCallback);
+
             VideoCapture videoCapture;
 
             try
@@ -133,10 +202,6 @@ namespace styletransfer
                 Console.WriteLine("No models found. Put the .onnx files in a 'models' folder.");
                 return;
             }
-
-            const string windowName = "Hackforge Style Transfer Demo";
-            Cv2.NamedWindow(windowName, WindowFlags.Normal | WindowFlags.KeepRatio);
-            Cv2.SetWindowProperty(windowName, WindowPropertyFlags.Fullscreen, (double)WindowFlags.FullScreen);
 
             Stopwatch stopwatch = new Stopwatch(); // Used for FPS counter
             Mat frame = new Mat(); // OpenCV matrix type
@@ -169,9 +234,9 @@ namespace styletransfer
                 }
 
                 // Scale up to the full display size, but keep aspect ratio
-                Rect r = Cv2.GetWindowImageRect(windowName);
-                int windowWidth = r.Width;
-                int windowHeight = r.Height;
+                Rect windowRect = Cv2.GetWindowImageRect(windowName);
+                int windowWidth = windowRect.Width;
+                int windowHeight = windowRect.Height;
 
                 float aspect = (float)frame.Width / frame.Height;
                 int displayWidth = windowWidth;
@@ -185,6 +250,72 @@ namespace styletransfer
                 using var display = new Mat();
                 Cv2.Resize(rendered, display, new Size(displayWidth, displayHeight), interpolation: InterpolationFlags.Cubic);
                 rendered.Dispose();
+
+                if (printState == PrintState.PrintRequested)
+                {
+                    Mat snapshot = display.Clone();            // copy, because `display` is reused/disposed
+                    Task.Run(() =>
+                    {
+                        try 
+                        {
+                            string printerIdentifier = "Liene";
+                            string printer = System.Drawing.Printing.PrinterSettings.InstalledPrinters
+                                .Cast<string>()
+                                .FirstOrDefault(p => p.IndexOf(printerIdentifier, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                            if (printer == null)
+                            {
+                                Console.WriteLine($"No eligible printer found.");
+                                printState = PrintState.None;
+                                return;
+                            }
+
+                            // Convert the Mat to a System.Drawing.Bitmap via an in-memory PNG
+                            Cv2.ImEncode(".png", snapshot, out byte[] png);
+                            using var ms = new MemoryStream(png);
+                            using var bmp = new System.Drawing.Bitmap(ms);
+
+                            using var doc = new System.Drawing.Printing.PrintDocument();
+                            doc.PrinterSettings.PrinterName = printer;
+                            if (!doc.PrinterSettings.IsValid)
+                            {
+                                Console.WriteLine($"Printer \"{printer}\" is not available.");
+                                return;
+                            }
+
+                            doc.DefaultPageSettings.Landscape = true;
+                            doc.DefaultPageSettings.Margins = new System.Drawing.Printing.Margins(25, 25, 25, 25);
+
+                            doc.PrintPage += (s, e) =>
+                            {
+                                // Scale to fit inside the page margins, keeping the aspect ratio, centered
+                                System.Drawing.RectangleF area = e.MarginBounds;
+                                float scale = Math.Min(area.Width / bmp.Width, area.Height / bmp.Height);
+                                float w = bmp.Width * scale, h = bmp.Height * scale;
+                                e.Graphics.DrawImage(bmp, area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2, w, h);
+                                e.HasMorePages = false;
+                            };
+
+                            doc.Print();
+                        }
+                        catch (Exception ex) { Console.WriteLine($"Print failed: {ex.Message}"); }
+                        finally 
+                        { 
+                            snapshot.Dispose();
+                            printState = PrintState.None;
+                        }
+                    });
+                    printState = PrintState.PrintInProgress;
+                }
+
+                if (mouseOverButton)
+                {
+                    Blit(display, buttonImageData2, buttonImageRect);
+                }
+                else
+                {
+                    Blit(display, buttonImageData, buttonImageRect);
+                }
 
                 if (showDiagnostics)
                 {
