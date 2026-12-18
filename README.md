@@ -58,5 +58,6 @@ The project is written in C# and is built using Visual Studio 2019. It takes dep
 * Microsoft.ML.OnnxRuntime
 * OpenCvSharp4
 * OpenCvSharp4.runtime.win
+* System.Drawing.Common
 
 It uses OpenCV for loading the webcam and window management, and ONNX to do the MLAI evaluation. 
